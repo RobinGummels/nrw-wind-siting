@@ -1,0 +1,5 @@
+"method","records","usable","min_m","median_m","max_m"
+"direct_atlas",425,425,75,100,150
+"power_below_75_m",1569,1569,14.85,65,74
+"power_between_bands",2327,2327,75.6,120,169
+"unavailable",192,0,,,

@@ -1,0 +1,997 @@
+---
+title: "Wind turbine siting in North Rhine-Westphalia, 1990–2024"
+subtitle: "Exploratory analysis and planned methods"
+author: "Robin Gummels"
+lang: en
+format:
+  pdf:
+    documentclass: article
+    papersize: a4
+    geometry: margin=18mm
+    fontsize: 10pt
+    number-sections: false
+    colorlinks: true
+    urlcolor: black
+    fig-pos: H
+    pdf-engine: lualatex
+    latex-auto-install: false
+    include-in-header:
+      text: |
+        \makeatletter
+        \AddToHook{cmd/maketitle/before}{%
+          \g@addto@macro\@author{\\[0.4em]\small
+            \href{https://github.com/RobinGummels/nrw-wind-siting}{github.com/RobinGummels/nrw-wind-siting}}}
+        \makeatother
+  html:
+    embed-resources: true
+    html-math-method: mathml
+    number-sections: false
+    toc: false
+    code-fold: true
+    code-summary: "Show R code"
+    code-copy: true
+    code-tools:
+      source: true
+      toggle: true
+engine: knitr
+execute:
+  echo: false
+  message: false
+  cache: false
+  error: false
+params:
+  mode: auto
+  max_age_days: 30
+---
+
+```{r}
+#| label: configuration
+#| include: false
+# This source is intentionally self-contained. Run from a writable directory.
+# auto uses a submitted snapshot first, otherwise the live cache (30 days).
+# refresh refetches the two WFS layers. rebuild also refetches static files.
+# snapshot requires the submitted file and never contacts the network.
+library(sf)
+library(stars)
+library(ggplot2)
+library(xml2)
+options(timeout = max(240, getOption("timeout")))
+knitr::opts_chunk$set(fig.width = 6.75, fig.align = "center", dpi = 180)
+if (knitr::is_latex_output()) knitr::opts_chunk$set(dev = "cairo_pdf")
+
+mode = match.arg(params$mode, c("auto", "refresh", "rebuild", "snapshot"))
+stopifnot(is.numeric(params$max_age_days), params$max_age_days >= 0)
+cache_dir = ".cache"
+live_file = file.path(cache_dir, "latest.rds")
+frozen_file = "data/submission.rds"
+schema = 2L
+heights = seq(75, 225, by = 25)
+wind_fields = paste0("v", heights)
+wfs = "https://www.wfs.nrw.de/umwelt/erneuerbare_energien_wfs"
+layers = c(operating = "Windenergieinbetrieb", retired = "Windenergiestillgelegt")
+base_url = "https://www.opengeodata.nrw.de/produkte/"
+wind_url = paste0(base_url, "umwelt_klima/energie/windatlas/",
+                  "WA-Windgeschwindigkeit-%dm_2025_EPSG25832.tif")
+boundary_url = paste0(base_url, "geobasis/vkg/dvg/dvg2/dvg2_EPSG25832_Shape.zip")
+sort_query = "SORTBY=einheitennummer"
+
+# All downloads go into temporary files first. Keep a working cache on failure.
+fetch = function(url, path) {
+  status = utils::download.file(url, path, mode = "wb", quiet = TRUE, method = "libcurl")
+  if (status != 0 || !file.exists(path) || file.size(path) == 0) {
+    stop("Incomplete download from ", url)
+  }
+  invisible(path)
+}
+
+replace_checked = function(tmp, dest) {
+  backup = tempfile(tmpdir = dirname(dest))
+  existed = file.exists(dest)
+  if (existed && !file.rename(dest, backup)) stop("Cannot move old cache ", dest)
+  if (!file.rename(tmp, dest)) {
+    if (existed) file.rename(backup, dest)
+    stop("Cannot install new cache ", dest)
+  }
+  if (existed) unlink(backup)
+  invisible(dest)
+}
+
+# Cache fixed-edition atlas layers independently of the monthly register.
+static_asset = function(url, validate) {
+  path = file.path(cache_dir, basename(url))
+  if (mode == "rebuild" || !file.exists(path)) {
+    tmp = tempfile(tmpdir = cache_dir, fileext = paste0(".", tools::file_ext(url)))
+    on.exit(unlink(tmp))
+    fetch(url, tmp)
+    validate(tmp)
+    replace_checked(tmp, path)
+  }
+  validate(path)
+  path
+}
+```
+
+```{r}
+#| label: register
+#| include: false
+# WFS 2.0 returns GML 3.2. The sampled result pages say numberMatched="unknown".
+# Request hits separately and verify both layers before publishing a cache.
+read_wfs = function(layer, query) {
+  url = paste0(wfs, "?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature",
+               "&TYPENAMES=erneuerbare_energien_wfs:", layer, "&", query)
+  tmp = tempfile(fileext = ".gml")
+  on.exit(unlink(tmp))
+  fetch(url, tmp)
+  doc = xml2::read_xml(tmp, options = c("NONET", "NOBLANKS"))
+  root = xml2::xml_root(doc)
+  if (xml2::xml_name(root) != "FeatureCollection") {
+    stop("Unexpected WFS response for ", layer, " — ", substr(xml2::xml_text(root), 1, 150))
+  }
+  root
+}
+
+get_layer = function(status) {
+  layer = layers[[status]]
+  hits = read_wfs(layer, "RESULTTYPE=hits")
+  expected = as.integer(xml_attr(hits, "numberMatched"))
+  if (!is.finite(expected) || expected < 1L) stop("Check WFS hits for ", layer)
+  pages = list()
+  start = 0L
+  while (start < expected) {
+    query = sprintf("COUNT=10000&STARTINDEX=%d&%s", start, sort_query)
+    root = read_wfs(layer, query)
+    nodes = xml_find_all(root, "./*[local-name()='member']/*")
+    n = length(nodes)
+    reported = xml_attr(root, "numberMatched")
+    stopifnot(reported %in% c("unknown", as.character(expected)),
+              n > 0L, n == as.integer(xml_attr(root, "numberReturned")),
+              all(xml_name(nodes) == layer), start + n <= expected)
+    field = function(name) {
+      xpath = sprintf("./*[local-name()='%s']", name)
+      trimws(xml_text(xml_find_first(nodes, xpath)))
+    }
+    number = function(name, pattern) {
+      value = field(name)
+      present = !is.na(value) & nzchar(value)
+      if (any(!grepl(pattern, value[present]))) stop("Review WFS field ", name, " in ", layer)
+      value[!present] = NA_character_
+      as.numeric(sub(",", ".", value, fixed = TRUE))
+    }
+    # Keep one row per feature, even where an optional value is absent.
+    geometry = xml_find_first(nodes, "./*[local-name()='msGeometry']")
+    point = xml_find_first(geometry, "./*[local-name()='Point']")
+    if (any(!is.na(geometry) & is.na(point))) stop("Unexpected WFS geometry in ", layer)
+    crs = xml_attr(point, "srsName")
+    pos = xml_text(xml_find_first(point, "./*[local-name()='pos']"))
+    if (any(!is.na(point) & (is.na(pos) | is.na(crs) | !grepl("25832$", crs)))) {
+      stop("Unexpected or incomplete WFS point in ", layer)
+    }
+    xy = strsplit(trimws(pos), "[[:space:]]+")
+    stopifnot(all(lengths(xy)[!is.na(pos)] == 2L))
+    coord = function(k) vapply(xy, function(z) as.numeric(z[k]), numeric(1))
+    x = coord(1)
+    y = coord(2)
+    stopifnot(all(is.finite(x[!is.na(pos)])), all(is.finite(y[!is.na(pos)])))
+    pages[[length(pages) + 1L]] = data.frame(
+      unit_id = field("einheitennummer"), status = status,
+      year = number("inbetriebnahmejahr", "^[0-9]{1,4}$"),
+      retirement_year = number("stilllegungsjahr", "^[0-9]{1,4}$"),
+      hub_m = number("nabenhoehe_m", "^-?[0-9]+([.,][0-9]+)?$"),
+      municipality = field("gemeinde"), edition = field("stand"),
+      x = x, y = y
+    )
+    start = start + n
+  }
+  tab = do.call(rbind, pages)
+  stopifnot(nrow(tab) == expected, !anyNA(tab$unit_id), all(nzchar(tab$unit_id)),
+            !anyDuplicated(tab$unit_id), !is.unsorted(tab$unit_id, strictly = TRUE))
+  tab
+}
+
+read_register = function() {
+  raw = do.call(rbind, lapply(names(layers), get_layer))
+  if (anyDuplicated(raw$unit_id)) stop("Resolve cross-layer unit IDs before analysis")
+  if (any(raw$retirement_year < raw$year & raw$retirement_year > 0, na.rm = TRUE)) {
+    stop("Review retirement years earlier than commissioning")
+  }
+  raw = raw[order(raw$unit_id, method = "radix"), ]
+  rownames(raw) = NULL
+  raw
+}
+```
+
+```{r}
+#| label: spatial-input
+#| include: false
+# Keep points in ETRS89 / UTM zone 32N. Never resample a statewide raster for a map.
+boundary_layers = function(path) {
+  files = unzip(path, list = TRUE)$Name
+  hit = grep("(rbz|gem)_nw[.]shp$", files, ignore.case = TRUE, value = TRUE)
+  stopifnot(sum(grepl("rbz_nw", hit)) == 1L, sum(grepl("gem_nw", hit)) == 1L)
+  hit
+}
+
+validate_grid = function(path) {
+  # Carry the official EPSG definition through GDAL's GeoTIFF key warning.
+  info = sf::gdal_utils("info", path, options = c("-json", "-nomd"), quiet = TRUE,
+                        config_options = c(GTIFF_SRS_SOURCE = "EPSG"))
+  grid = jsonlite::fromJSON(info, simplifyVector = FALSE)
+  band = grid$bands[[1L]]
+  transform = unlist(grid$geoTransform)
+  stopifnot(grid$driverShortName == "GTiff", st_crs(grid$coordinateSystem$wkt) == st_crs(25832),
+            length(grid$bands) == 1L, band$type == "Float32", identical(band$noDataValue, -99999),
+            is.null(band$scale) || band$scale == 1, is.null(band$offset) || band$offset == 0,
+            length(transform) == 6L, all(abs(transform[c(2, 3, 5, 6)] - c(30, 0, 0, -30)) < 1e-6))
+  data.frame(columns = grid$size[[1]], rows = grid$size[[2]], west = transform[1],
+             north = transform[4], dx = transform[2], dy = transform[6],
+             type = band$type, nodata = band$noDataValue,
+             scale = if (is.null(band$scale)) 1 else band$scale,
+             offset = if (is.null(band$offset)) 0 else band$offset,
+             band_unit = if (is.null(band$unit)) "untagged" else band$unit)
+}
+
+extract_profile = function(path, xy) {
+  # Matrix input avoids repeated feature conversions. Keep the containing cell.
+  prior = Sys.getenv("GTIFF_SRS_SOURCE", unset = NA_character_)
+  on.exit(if (is.na(prior)) Sys.unsetenv("GTIFF_SRS_SOURCE") else Sys.setenv(GTIFF_SRS_SOURCE = prior))
+  Sys.setenv(GTIFF_SRS_SOURCE = "EPSG")
+  raster = stars::read_stars(path, proxy = TRUE)
+  values = stars::st_extract(raster, at = xy, bilinear = FALSE)
+  stopifnot(nrow(values) == nrow(xy), ncol(values) == 1L)
+  v = if (is.matrix(values)) values[, 1L] else values[[1L]]
+  stopifnot(length(v) == nrow(xy), any(is.finite(v)))
+  # Fail on suspicious encodings instead of guessing factors or NoData values.
+  if (any(is.infinite(v)) || any(v < 0 | v > 30, na.rm = TRUE) ||
+      median(v, na.rm = TRUE) < 1) stop("Inspect wind units, scale or NoData in ", path)
+  v
+}
+
+# First sorted ID and edition plus a layer count are a low-cost change signal.
+# A forced refresh remains necessary for silent corrections within an edition.
+same_release = function(old) {
+  for (status in names(layers)) {
+    layer = layers[[status]]
+    previous = old$data[old$data$status == status, ]
+    first = previous[1L, ]
+    if (is.na(first$edition) || !nzchar(first$edition)) return(FALSE)
+    counts = read_wfs(layer, "RESULTTYPE=hits")
+    matched = as.integer(xml_attr(counts, "numberMatched"))
+    if (is.na(matched) || matched != nrow(previous)) return(FALSE)
+    one = read_wfs(layer, paste("COUNT=1", sort_query, sep = "&"))
+    id = xml_text(xml_find_first(one, ".//*[local-name()='einheitennummer']"))
+    edition = xml_text(xml_find_first(one, ".//*[local-name()='stand']"))
+    if (!identical(trimws(id), first$unit_id) || !identical(trimws(edition), first$edition)) return(FALSE)
+  }
+  TRUE
+}
+
+build_bundle = function() {
+  dir.create(cache_dir, recursive = TRUE, showWarnings = FALSE)
+  raw = read_register()
+  retrieved = Sys.time()
+  keep = is.finite(raw$x) & is.finite(raw$y)
+  if (!any(keep)) stop("No WFS point coordinates. Inspect GML geometry.")
+  xy = as.matrix(raw[keep, c("x", "y")])
+  if (any(xy[,1] < 200000 | xy[,1] > 600000 | xy[,2] < 5400000 | xy[,2] > 5950000)) {
+    stop("Review out-of-range coordinates or axis order")
+  }
+  boundary_path = static_asset(boundary_url, boundary_layers)
+  folder = tempfile()
+  dir.create(folder)
+  on.exit(unlink(folder, recursive = TRUE))
+  shp = boundary_layers(boundary_path)
+  unzip(boundary_path, exdir = folder)
+  districts = st_read(file.path(folder, grep("rbz_nw", shp, value = TRUE)), quiet = TRUE)
+  municipalities = st_read(file.path(folder, grep("gem_nw", shp, value = TRUE)), quiet = TRUE)
+  stopifnot(nrow(districts) == 5L, all(st_is_valid(districts)), st_crs(districts) == st_crs(25832),
+            !anyDuplicated(districts$KN))
+  points = st_as_sf(raw[keep, ], coords = c("x", "y"), crs = 25832)
+  hits = st_intersects(points, districts)
+  near = st_is_within_distance(points, st_boundary(districts), dist = 50)
+  polygon = vapply(hits, function(i) if (length(i) == 1L) i else NA_integer_, integer(1))
+  # Cross-check district prefixes of official municipality codes against the point join.
+  muni_codes = split(substr(municipalities$KN, 1, 3), municipalities$GN)
+  unique_code = vapply(muni_codes, function(code) {
+    code = unique(code)
+    if (length(code) == 1L) code else NA_character_
+  }, character(1))
+  admin = match(unique_code[points$municipality], substr(districts$KN, 1, 3))
+  review = is.na(polygon) | (!is.na(admin) & admin != polygon) | lengths(near) > 0L
+  chosen = polygon
+  chosen[review] = admin[review]
+  raw$district = NA_character_
+  raw$district[keep] = districts$GN[chosen]
+  district_audit = data.frame(unit_id = points$unit_id[review], municipality = points$municipality[review],
+                              matches = lengths(hits)[review], within_50m = lengths(near)[review] > 0L,
+                              polygon = districts$GN[polygon[review]], code = districts$GN[admin[review]],
+                              district = districts$GN[chosen[review]])
+  districts = districts[, c("KN", "GN", "STAND")]
+  paths = c(boundary_path)
+  grids = list()
+  # Start with the reference height to detect problems before downloading the rest.
+  for (h in c(150, setdiff(heights, 150))) {
+    path = static_asset(sprintf(wind_url, h), validate_grid)
+    column = paste0("v", h)
+    grids[[column]] = data.frame(height_m = h, validate_grid(path))
+    raw[[column]] = NA_real_
+    raw[[column]][keep] = extract_profile(path, xy)
+    paths = c(paths, path)
+  }
+  files = data.frame(file = basename(paths), bytes = file.size(paths),
+                     md5 = unname(tools::md5sum(paths)))
+  list(schema = schema, data = raw, districts = districts, retrieved = retrieved,
+       checked = retrieved, district_audit = district_audit, grids = do.call(rbind, grids),
+       wfs = wfs, layers = layers, files = files, wind_url = wind_url,
+       boundary_url = boundary_url, software = sessionInfo(),
+       spatial_software = sf::sf_extSoftVersion())
+}
+
+read_bundle = function(path) {
+  b = readRDS(path)
+  stopifnot(identical(b$schema, schema), identical(b$layers, layers),
+            all(c("unit_id", "x", "y", "year", "status", "district", "hub_m", wind_fields) %in% names(b$data)),
+            !anyDuplicated(b$data$unit_id), inherits(b$districts, "sf"))
+  b
+}
+
+get_bundle = function() {
+  if (mode == "snapshot" || (mode == "auto" && file.exists(frozen_file))) {
+    if (!file.exists(frozen_file)) stop("Missing data/submission.rds. Run in auto mode first.")
+    return(read_bundle(frozen_file))
+  }
+  b = NULL
+  if (mode == "auto" && file.exists(live_file)) {
+    previous = read_bundle(live_file)
+    age = as.numeric(difftime(Sys.time(), previous$checked, units = "days"))
+    if (age >= 0 && age < params$max_age_days) return(previous)
+    if (same_release(previous)) {
+      b = previous
+      b$checked = Sys.time()
+    }
+  }
+  if (is.null(b)) b = build_bundle()
+  tmp = tempfile(tmpdir = cache_dir)
+  on.exit(unlink(tmp))
+  saveRDS(b, tmp, compress = "xz")
+  read_bundle(tmp)
+  replace_checked(tmp, live_file)
+  b
+}
+bundle = get_bundle()
+```
+
+```{r}
+#| label: local-power-law
+#| include: false
+positive = function(x) is.finite(x) & x > 0
+
+# Reference heights are explicit so a held-out layer cannot enter its own estimate.
+power_transfer = function(h, z1, z2, u1, u2) {
+  stopifnot(length(z1) == 1L, length(z2) == 1L, positive(z1), positive(z2),
+            z1 < z2, length(u1) == length(u2), length(h) %in% c(1L, length(u1)))
+  h = rep_len(h, length(u1))
+  ok = positive(h) & positive(u1) & positive(u2)
+  alpha = estimate = rep(NA_real_, length(h))
+  alpha[ok] = log(u2[ok] / u1[ok]) / log(z2 / z1)
+  estimate[ok] = u1[ok] * (h[ok] / z1)^alpha[ok]
+  estimate[!positive(estimate)] = NA_real_
+  data.frame(alpha = alpha, vhub = estimate)
+}
+
+```
+
+```{r}
+#| label: wind-transfer
+#| include: false
+wind_at_hub = function(h, profile) {
+  result = data.frame(method = "unavailable", z1_m = NA_real_, z2_m = NA_real_,
+                      alpha = NA_real_, vhub = NA_real_, reason = "unknown_height")
+  if (!positive(h)) return(result)
+  exact = match(h, heights)
+  if (!is.na(exact)) {
+    result$method = "direct_atlas"
+    result$z1_m = heights[exact]
+    if (positive(profile[exact])) result$vhub = unname(profile[exact])
+    result$reason = if (is.na(result$vhub)) "invalid_atlas_band" else NA_character_
+    return(result)
+  }
+  i = min(max(1L, findInterval(h, heights)), length(heights) - 1L)
+  j = i + 1L
+  result$z1_m = heights[i]
+  result$z2_m = heights[j]
+  result$method = "power_between_bands"
+  if (h < min(heights)) result$method = "power_below_75_m"
+  if (h > max(heights)) result$method = "power_above_225_m"
+  if (!all(positive(profile[c(i, j)]))) {
+    result$reason = "invalid_bracketing_band"
+    return(result)
+  }
+  estimate = power_transfer(h, heights[i], heights[j], profile[i], profile[j])
+  result$alpha = estimate$alpha
+  result$vhub = estimate$vhub
+  result$reason = if (is.na(result$vhub)) "invalid_transfer" else NA_character_
+  result
+}
+
+known_profile = 6 * (heights / 100)^0.25
+flat_profile = rep(6, length(heights))
+falling_profile = rev(known_profile)
+example = power_transfer(140, 125, 150, 6.5, 6.8)
+test_heights = c(60, 75, 140, 225, 240)
+test_wind = vapply(test_heights, function(h) wind_at_hub(h, known_profile)$vhub, numeric(1))
+expected_wind = 6 * (test_heights / 100)^0.25
+stopifnot(abs(example$alpha - 0.24747724) < 1e-8, abs(example$vhub - 6.68488125) < 1e-8,
+          max(abs(test_wind - expected_wind)) < 1e-12,
+          wind_at_hub(60, known_profile)$z1_m == 75, wind_at_hub(60, known_profile)$z2_m == 100,
+          wind_at_hub(140, known_profile)$z1_m == 125, wind_at_hub(140, known_profile)$z2_m == 150,
+          wind_at_hub(240, known_profile)$z1_m == 200, wind_at_hub(240, known_profile)$z2_m == 225,
+          wind_at_hub(140, flat_profile)$alpha == 0, wind_at_hub(140, flat_profile)$vhub == 6,
+          wind_at_hub(140, falling_profile)$alpha < 0,
+          wind_at_hub(140, falling_profile)$vhub < falling_profile[3L],
+          wind_at_hub(75, c(6, rep(NA_real_, 6)))$vhub == 6,
+          wind_at_hub(225, c(rep(NA_real_, 6), 7))$vhub == 7,
+          is.na(wind_at_hub(150, replace(known_profile, 4L, 0))$vhub),
+          is.na(wind_at_hub(140, replace(known_profile, 3L, NA_real_))$vhub),
+          is.na(wind_at_hub(140, replace(known_profile, 4L, Inf))$vhub),
+          is.na(wind_at_hub(NA_real_, known_profile)$vhub),
+          is.na(wind_at_hub(0, known_profile)$vhub),
+          is.na(wind_at_hub(240, replace(known_profile, 6L, 0))$vhub))
+
+raw = bundle$data
+editions = unique(na.omit(raw$edition))
+stand = paste(sort(editions[nzchar(editions)]), collapse = ", ")
+if (!nzchar(stand)) stand = "unspecified"
+retrieved = format(bundle$retrieved, "%Y-%m-%d", tz = "UTC")
+located = is.finite(raw$x) & is.finite(raw$y)
+period_ok = is.finite(raw$year) & raw$year >= 1990 & raw$year <= 2025
+```
+
+```{r}
+#| label: define-cohorts
+#| include: false
+starts = seq(1990, 2020, by = 5)
+cohort_names = sprintf("%d–%02d", starts, (starts + 4) %% 100)
+main = raw[located & period_ok & raw$year <= 2024, ]
+cohort_start = 5L * (main$year %/% 5L)
+main$cohort = factor(cohort_start, levels = starts, labels = cohort_names)
+main$has_v150 = positive(main$v150)
+main$height_known = positive(main$hub_m)
+```
+
+```{r}
+#| label: transfer-audit
+#| include: false
+stopifnot(!anyNA(raw$unit_id), !anyDuplicated(raw$unit_id), all(nzchar(raw$unit_id)),
+          all(table(main$cohort) > 0), any(main$has_v150), st_crs(bundle$districts) == st_crs(25832))
+profiles = as.matrix(main[, wind_fields])
+
+hub_transfer = function(turbines, profiles) {
+  records = lapply(seq_len(nrow(turbines)), function(i) wind_at_hub(turbines$hub_m[i], profiles[i, ]))
+  detail = cbind(turbines[, c("unit_id", "year", "cohort", "hub_m", "v150")],
+                 do.call(rbind, records))
+  detail$has_both = positive(detail$v150) & positive(detail$vhub)
+  detail$reason[positive(detail$vhub) & !positive(detail$v150)] = "invalid_150_m_reference"
+  detail
+}
+
+transfer = hub_transfer(main, profiles)
+stopifnot(identical(transfer$unit_id, main$unit_id), !anyDuplicated(transfer$unit_id),
+          all(main$height_known[transfer$has_both]))
+height_audit = lapply(split(transfer, transfer$method), function(a) {
+  h = a$hub_m[positive(a$hub_m)]
+  data.frame(method = a$method[1], records = nrow(a), usable = sum(a$has_both),
+             min_m = if (length(h)) min(h) else NA_real_, median_m = median(h),
+             max_m = if (length(h)) max(h) else NA_real_)
+})
+height_audit = do.call(rbind, height_audit)
+
+quantiles = function(x) {
+  if (length(x)) unname(quantile(x, c(.25, .5, .75))) else rep(NA_real_, 3L)
+}
+avg = function(x) if (length(x)) mean(x) else NA_real_
+pct = function(n, total) if (total > 0) 100 * n / total else NA_real_
+
+# Flag extreme values relative to each interval's observed distribution. Retain all estimates.
+intervals = seq_len(length(heights) - 1L)
+shear_reference = lapply(intervals, function(i) {
+  power_transfer(heights[i], heights[i], heights[i + 1L], profiles[, i], profiles[, i + 1L])$alpha
+})
+shear_fences = lapply(shear_reference, function(x) {
+  q = quantiles(x[is.finite(x)])
+  q[c(1, 3)] + c(-1.5, 1.5) * (q[3] - q[1])
+})
+flag_shear = function(tab) {
+  tab$declining_profile = tab$alpha < 0
+  tab$alpha_outlier = rep(NA, nrow(tab))
+  for (i in intervals) {
+    rows = which(is.finite(tab$alpha) & tab$z1_m == heights[i])
+    fence = shear_fences[[i]]
+    tab$alpha_outlier[rows] = tab$alpha[rows] < fence[1] | tab$alpha[rows] > fence[2]
+  }
+  tab
+}
+transfer = flag_shear(transfer)
+rq2 = transfer[transfer$has_both, ]
+shear_stats = function(x, i, sample) {
+  x = x[is.finite(x)]
+  q = quantiles(x)
+  fence = shear_fences[[i]]
+  data.frame(sample = sample, z1_m = heights[i], z2_m = heights[i + 1L],
+             n = length(x), n_declining = sum(x < 0), n_flat = sum(x == 0),
+             n_outlier = sum(x < fence[1] | x > fence[2]), mean = avg(x),
+             min = if (length(x)) min(x) else NA_real_, q1 = q[1], median = q[2], q3 = q[3],
+             max = if (length(x)) max(x) else NA_real_)
+}
+shear = lapply(intervals, function(i) {
+  rq2_alpha = rq2$alpha[which(rq2$z1_m == heights[i])]
+  rbind(shear_stats(shear_reference[[i]], i, "all_atlas_profiles"),
+        shear_stats(rq2_alpha, i, "rq2"))
+})
+shear = do.call(rbind, shear)
+
+# Five internal bands and two downward transfers at the same turbine locations.
+holdouts = data.frame(target_m = c(heights[2:6], 75, 75),
+                      z1_m = c(heights[1:5], 100, 125), z2_m = c(heights[3:7], 125, 150))
+transfer_errors = lapply(seq_len(nrow(holdouts)), function(i) {
+  test = holdouts[i, ]
+  u1 = profiles[, match(test$z1_m, heights)]
+  u2 = profiles[, match(test$z2_m, heights)]
+  truth = profiles[, match(test$target_m, heights)]
+  fit = power_transfer(test$target_m, test$z1_m, test$z2_m, u1, u2)
+  error = fit$vhub[positive(truth)] - truth[positive(truth)]
+  error = error[is.finite(error)]
+  data.frame(test, n = length(error), bias_ms = avg(error), mae_ms = avg(abs(error)),
+             rmse_ms = sqrt(avg(error^2)))
+})
+transfer_errors = do.call(rbind, transfer_errors)
+```
+
+```{r}
+#| label: local-distances
+#| include: false
+local_distances = function(unit, candidates) {
+  dx = candidates$x - unit$x
+  dy = candidates$y - unit$y
+  distance_m = sqrt(dx^2 + dy^2)
+  other_unit = candidates$unit_id != unit$unit_id
+  contemporary = other_unit & abs(candidates$year - unit$year) <= 1
+  within_1km = other_unit & distance_m <= 1000
+  list(distance_m = distance_m, contemporary = contemporary, within_1km = within_1km)
+}
+```
+
+```{r}
+#| label: neighbourhoods
+#| include: false
+# Coordinates are EPSG:25832 eastings and northings. Use all registered NRW
+# candidates in the time window before summarising focal units by cohort.
+neighbours = function(focal, candidates) {
+  result = lapply(seq_len(nrow(focal)), function(i) {
+    a = focal[i, ]
+    local = local_distances(a, candidates)
+    distance = local$distance_m
+    contemporary = local$contemporary
+    earlier = local$within_1km & candidates$year < a$year
+    retirement_known = positive(candidates$retirement_year)
+    operating = candidates$status == "operating"
+    retired = candidates$status == "retired"
+    later_retirement = retired & retirement_known & candidates$retirement_year > a$year
+    same_year = retired & retirement_known & candidates$retirement_year == a$year
+    min_distance = function(x) if (length(x)) min(x) else NA_real_
+    close = distance[contemporary]
+    distinct = contemporary & distance > 0
+    distinct_close = distinct & distance <= 1000
+    data.frame(unit_id = a$unit_id, nearest_m = min_distance(close),
+               n_within_1000 = sum(contemporary & local$within_1km), isolated_750 = all(close > 750),
+               isolated_1500 = all(close > 1500),
+               nearest_distinct_m = min_distance(distance[distinct]),
+               n_distinct_locations_1000 = nrow(unique(candidates[distinct_close, c("x", "y")])),
+               stock_strict = any(earlier & (operating | later_retirement)),
+               stock_including_same_year = any(earlier & (operating | later_retirement | same_year)),
+               stock_unknown_retirement = any(earlier & retired & !retirement_known))
+  })
+  do.call(rbind, result)
+}
+
+# Cross the 1999/2000 cohort boundary and include exactly 1,000 m.
+pattern = data.frame(unit_id = letters[1:9], x = c(0, 1000, 1100, 100, 200, 300, 400, 0, 5000),
+                     y = 0, year = c(1999, 2000, 2000, 2001, 1996, 1995, 1994, 2010, 1989),
+                     status = c(rep("operating", 4), rep("retired", 3), "operating", "operating"),
+                     retirement_year = c(rep(NA, 4), 1999, NA, 1998, NA, NA))
+check = neighbours(pattern[c(1, 8), ], pattern)
+stopifnot(check$nearest_m[1] == 1000, check$n_within_1000[1] == 1L,
+          check$isolated_750[1], !check$isolated_1500[1],
+          !check$stock_strict[1], check$stock_including_same_year[1], check$stock_unknown_retirement[1],
+          is.na(check$nearest_m[2]), check$n_within_1000[2] == 0L)
+pattern$year[8] = 1999
+pattern$retirement_year[7] = 2000
+check = neighbours(pattern[1, ], pattern)
+stopifnot(check$nearest_m == 0, check$n_within_1000 == 2L,
+          check$nearest_distinct_m == 1000, check$n_distinct_locations_1000 == 1L,
+          check$stock_strict)
+
+context_ok = located & positive(raw$year) & raw$year <= 2025
+context = raw[context_ok, ]
+nb = neighbours(main, context)
+stopifnot(identical(nb$unit_id, main$unit_id),
+          all(!nb$stock_strict | nb$stock_including_same_year),
+          all(nb$isolated_1500 <= (nb$n_within_1000 == 0L)),
+          all((nb$n_within_1000 == 0L) <= nb$isolated_750))
+
+group_names = c("Isolated (0)", "One neighbour (1)", "Small group (2–4)", "Large group (5+)")
+nb$group = cut(nb$n_within_1000, c(-1, 0, 1, 4, Inf), labels = group_names)
+points = st_as_sf(main, coords = c("x", "y"), crs = 25832)
+state_outline = st_boundary(st_union(st_geometry(bundle$districts)))
+nb$boundary_m = as.numeric(st_distance(points, state_outline))
+nb$edge_1500 = nb$boundary_m <= 1500
+nb$nearest_may_cross_border = is.na(nb$nearest_m) | nb$nearest_m > nb$boundary_m
+nb$cohort = main$cohort
+co_location = duplicated(context[, c("x", "y")]) |
+  duplicated(context[, c("x", "y")], fromLast = TRUE)
+co_located = context[co_location, c("unit_id", "x", "y", "district", "year", "status", "retirement_year")]
+co_located = co_located[order(co_located$x, co_located$y, co_located$year), ]
+# Exact co-location and compatible retirement timing suggest a possible replacement.
+# This audit supplies no link between projects or registry entries.
+co_located$timing_compatible_with_replacement = vapply(seq_len(nrow(co_located)), function(i) {
+  row = co_located[i, ]
+  earlier = co_located$x == row$x & co_located$y == row$y & co_located$year < row$year
+  retired = co_located$status == "retired" & positive(co_located$retirement_year)
+  any(earlier & retired & co_located$retirement_year <= row$year)
+}, logical(1))
+
+group_counts = table(nb$cohort, nb$group)
+group_shares = prop.table(group_counts, margin = 1)
+populated = rowSums(group_counts) > 0
+stopifnot(all(abs(rowSums(group_shares[populated, , drop = FALSE]) - 1) < 1e-12))
+nb_stats = lapply(cohort_names, function(period) {
+  a = nb[nb$cohort == period, ]
+  x = a$nearest_m[is.finite(a$nearest_m)]
+  q = quantiles(x)
+  data.frame(cohort = period, n = nrow(a), distance_n = length(x),
+             without_any_contemporary = sum(is.na(a$nearest_m)),
+             nearest_q1_m = q[1], nearest_median_m = q[2], nearest_q3_m = q[3],
+             isolated_n = sum(a$n_within_1000 == 0L),
+             one_neighbour_n = sum(a$n_within_1000 == 1L),
+             small_group_n = sum(a$n_within_1000 %in% 2:4),
+             large_group_n = sum(a$n_within_1000 >= 5L),
+             isolated_750_pct = pct(sum(a$isolated_750), nrow(a)),
+             isolated_1000_pct = pct(sum(a$n_within_1000 == 0L), nrow(a)),
+             isolated_1500_pct = pct(sum(a$isolated_1500), nrow(a)),
+             isolated_distinct_locations_1000_pct = pct(sum(a$n_distinct_locations_1000 == 0L), nrow(a)),
+             nearest_distinct_median_m = median(a$nearest_distinct_m, na.rm = TRUE),
+             near_border_1500_n = sum(a$edge_1500),
+             isolated_interior_1000_pct = pct(sum(a$n_within_1000 == 0L & !a$edge_1500), sum(!a$edge_1500)),
+             nearest_interior_median_m = median(a$nearest_m[!a$edge_1500], na.rm = TRUE),
+             nearest_may_cross_border_n = sum(a$nearest_may_cross_border),
+             stock_strict_pct = pct(sum(a$stock_strict), nrow(a)),
+             stock_same_year_pct = pct(sum(a$stock_including_same_year), nrow(a)),
+             stock_unknown_retirement_n = sum(a$stock_unknown_retirement))
+})
+nb_stats = do.call(rbind, nb_stats)
+```
+
+```{r}
+#| label: site-wind
+#| include: false
+# Keep the 150 m sample independent of the availability of hub heights.
+site_wind = main[main$has_v150, c("cohort", "v150")]
+wind_by_cohort = split(site_wind$v150, site_wind$cohort)
+site_counts = lengths(wind_by_cohort)
+site_means = vapply(wind_by_cohort, avg, numeric(1))
+site_quartiles = lapply(wind_by_cohort, quantiles)
+```
+
+```{r}
+#| label: cohort-results
+#| include: false
+summary_height = function(x) {
+  c(n = nrow(x), v150 = avg(x$v150), vhub = avg(x$vhub),
+    height_adjustment = avg(x$vhub - x$v150), hub_m = avg(x$hub_m))
+}
+cohort_results = lapply(cohort_names, function(period) {
+  a = main[main$cohort == period, ]
+  tab = transfer[transfer$cohort == period, ]
+  q = site_quartiles[[period]]
+  h = summary_height(tab[tab$has_both, ])
+  site_mean = site_means[[period]]
+  data.frame(cohort = period, turbines = nrow(a), retired = sum(a$status == "retired"),
+             has_v150 = site_counts[[period]], mean_v150_ms = site_mean, q1_v150_ms = q[1],
+             median_v150_ms = q[2], q3_v150_ms = q[3],
+             hub_height_unknown = sum(!a$height_known),
+             hub_below_75_m = sum(a$height_known & a$hub_m < 75),
+             hub_above_225_m = sum(a$height_known & a$hub_m > 225),
+             known_height_missing_hub_wind = sum(a$height_known & !positive(tab$vhub)),
+             extrapolated_below_75_n = sum(tab$has_both & tab$method == "power_below_75_m"),
+             extrapolated_above_225_n = sum(tab$has_both & tab$method == "power_above_225_m"),
+             hub_wind_available = h[["n"]], hub_coverage_pct = pct(h[["n"]], nrow(a)),
+             hub_height_known_n = sum(a$height_known),
+             mean_hub_rq2_m = h[["hub_m"]], rq2_mean_v150_ms = h[["v150"]],
+             rq2_mean_vhub_ms = h[["vhub"]], rq2_mean_adjustment_ms = h[["height_adjustment"]],
+             rq2_minus_rq1_v150_ms = h[["v150"]] - site_mean,
+             district_unknown = sum(is.na(a$district) | !nzchar(a$district)))
+})
+coh = do.call(rbind, cohort_results)
+stopifnot(sum(coh$turbines) == nrow(main), sum(coh$has_v150) == nrow(site_wind),
+          sum(coh$hub_wind_available) == nrow(rq2), all(coh$hub_wind_available <= coh$has_v150),
+          all(coh$hub_wind_available <= coh$hub_height_known_n))
+
+offset_type = function(site, hub, adjustment, tol = 1e-10) {
+  if (!all(is.finite(c(site, hub, adjustment)))) return("unavailable")
+  if (site >= -tol) return("no_site_decline")
+  if (adjustment <= tol) return("no_offset")
+  if (abs(hub) <= tol) return("full")
+  if (hub < 0) return("partial")
+  "more_than_full"
+}
+stopifnot(offset_type(-.2, -.3, -.1) == "no_offset", offset_type(-.2, -.1, .1) == "partial",
+          offset_type(-.2, 0, .2) == "full", offset_type(-.2, .1, .3) == "more_than_full",
+          offset_type(.1, .2, .1) == "no_site_decline")
+earlier = c(seq_len(nrow(coh) - 1L), 1L)
+later = c(seq.int(2L, nrow(coh)), nrow(coh))
+contrasts = data.frame(comparison = c(rep("successive", nrow(coh) - 1L), "first_to_last"),
+                       earlier = coh$cohort[earlier], later = coh$cohort[later],
+                       earlier_n = coh$hub_wind_available[earlier], later_n = coh$hub_wind_available[later],
+                       delta_hub_height_m = coh$mean_hub_rq2_m[later] - coh$mean_hub_rq2_m[earlier],
+                       delta_v150_ms = coh$rq2_mean_v150_ms[later] - coh$rq2_mean_v150_ms[earlier],
+                       delta_vhub_ms = coh$rq2_mean_vhub_ms[later] - coh$rq2_mean_vhub_ms[earlier],
+                       delta_adjustment_ms = coh$rq2_mean_adjustment_ms[later] - coh$rq2_mean_adjustment_ms[earlier])
+contrasts$identity_residual_ms = contrasts$delta_vhub_ms - contrasts$delta_v150_ms - contrasts$delta_adjustment_ms
+stopifnot(all(abs(contrasts$identity_residual_ms) < 1e-12, na.rm = TRUE))
+contrasts$offset = mapply(offset_type, contrasts$delta_v150_ms, contrasts$delta_vhub_ms,
+                          contrasts$delta_adjustment_ms, USE.NAMES = FALSE)
+
+district = factor(main$district, levels = sort(bundle$districts$GN))
+district_counts = table(main$cohort, district, useNA = "ifany")
+district_results = as.data.frame(district_counts, responseName = "n", stringsAsFactors = FALSE)
+names(district_results)[1:2] = c("cohort", "district")
+district_results$district[is.na(district_results$district)] = "Unassigned"
+assigned = district_results$district != "Unassigned"
+district_results$share_assigned_pct = NA_real_
+district_shares = prop.table(table(main$cohort, district), margin = 1)
+district_results$share_assigned_pct[assigned] = 100 * as.vector(district_shares)
+stopifnot(sum(district_results$n) == nrow(main))
+for (i in seq_along(group_names)) nb_stats[[paste0("group_", i, "_pct")]] = 100 * group_shares[, i]
+names(nb_stats)[match(paste0("group_", 1:4, "_pct"), names(nb_stats))] =
+  c("isolated_pct", "one_neighbour_pct", "small_group_pct", "large_group_pct")
+
+hub_reason = ifelse(is.na(transfer$reason), "available", transfer$reason)
+exclusions = as.data.frame(table(cohort = transfer$cohort, reason = hub_reason),
+                           responseName = "n", stringsAsFactors = FALSE)
+audit = data.frame(
+  metric = c("raw_units", "operating", "retired", "year_before_1990", "year_after_2025",
+             "year_missing", "missing_coordinates_1990_2025", "focal_units_1990_2024",
+             "located_1989_context", "unlocated_1989_context", "located_2025_context", "unlocated_2025_context",
+             "older_than_1989_stock_context", "unassigned_districts", "co_located_units_all_context",
+             "timing_compatible_with_replacement_all_context", "retired_unknown_year_all_context"),
+  n = c(nrow(raw), sum(raw$status == "operating"), sum(raw$status == "retired"),
+        sum(raw$year < 1990, na.rm = TRUE), sum(raw$year > 2025, na.rm = TRUE), sum(is.na(raw$year)),
+        sum(period_ok & !located), nrow(main),
+        sum(located & raw$year == 1989, na.rm = TRUE), sum(!located & raw$year == 1989, na.rm = TRUE),
+        sum(located & raw$year == 2025, na.rm = TRUE), sum(!located & raw$year == 2025, na.rm = TRUE),
+        sum(context$year < 1989), sum(is.na(district)), nrow(co_located),
+        sum(co_located$timing_compatible_with_replacement),
+        sum(context$status == "retired" & !positive(context$retirement_year))))
+bundle_path = if (mode == "snapshot" || (mode == "auto" && file.exists(frozen_file))) frozen_file else live_file
+results_dir = if (bundle_path == frozen_file) "results" else file.path(cache_dir, "analysis-results")
+provenance = data.frame(bundle_md5 = unname(tools::md5sum(bundle_path)), editions = stand,
+                        retrieved_utc = format(bundle$retrieved, tz = "UTC", usetz = TRUE),
+                        dvg2_edition = paste(unique(bundle$districts$STAND), collapse = ", "),
+                        atlas = "Windatlas NRW 2025", reference_climate = "2009-2023", epsg = 25832)
+tables = list("cohorts" = coh, "districts" = district_results, "rq2-contrasts" = contrasts,
+              "transfer-diagnostics" = transfer_errors, "shear-exponents" = shear,
+              "neighbourhoods" = nb_stats, "hub-transfer" = transfer, "height-audit" = height_audit,
+              "hub-exclusions" = exclusions,
+              "co-locations" = co_located, "data-audit" = audit, "provenance" = provenance)
+dir.create(results_dir, recursive = TRUE, showWarnings = FALSE)
+for (name in names(tables)) {
+  path = file.path(results_dir, paste0(name, ".csv"))
+  write.csv(tables[[name]], path, row.names = FALSE, na = "", fileEncoding = "UTF-8")
+}
+```
+
+
+```{r}
+#| label: report-format
+#| include: false
+nfmt = function(x) format(x, big.mark = ",", scientific = FALSE, trim = TRUE)
+pc = function(x) sprintf("%.1f%%", x)
+teal = "#12675e"
+rust = "#af5023"
+ink = "#283c49"
+paper = theme_minimal(base_size = 10) +
+  theme(panel.grid.minor = element_blank(), panel.grid.major.x = element_blank(),
+        panel.grid.major.y = element_line(colour = "#dce1e2", linewidth = .3),
+        legend.position = "top", legend.title = element_blank(),
+        legend.key.size = grid::unit(4, "mm"), legend.margin = margin(0, 0, 1, 0),
+        axis.title.x = element_blank(), axis.text = element_text(colour = "black"),
+        plot.margin = margin(3, 5, 3, 3))
+
+site_deltas = diff(coh$mean_v150_ms)
+site_pattern = if (any(site_deltas > 0) && any(site_deltas < 0)) "rose and fell between cohorts" else
+  "changed in one direction across cohorts"
+site_change = coh$mean_v150_ms[nrow(coh)] - coh$mean_v150_ms[1L]
+span = contrasts[contrasts$comparison == "first_to_last", ]
+height_start = head(coh$mean_hub_rq2_m, 1L)
+height_end = tail(coh$mean_hub_rq2_m, 1L)
+isolated_start = head(nb_stats$isolated_1000_pct, 1L)
+isolated_end = tail(nb_stats$isolated_1000_pct, 1L)
+offset_text = c(no_offset = ", leaving the site decline uncompensated",
+                partial = ", partly offsetting the site decline",
+                full = ", fully offsetting the site decline",
+                more_than_full = ", more than offsetting the site decline",
+                no_site_decline = "", unavailable = "")
+```
+
+::: {.content-visible when-format="html"}
+[github.com/RobinGummels/nrw-wind-siting](https://github.com/RobinGummels/nrw-wind-siting)
+:::
+
+# Study design and data
+
+A taller tower can reach stronger winds even where the site itself is less windy. The study also asks whether new turbines are increasingly built near other new installations in North Rhine-Westphalia (NRW).
+
+- **RQ1.** Have new turbines moved to less windy sites?
+- **RQ2.** Have taller towers offset any decline in site wind resources?
+- **RQ3.** Are new turbines increasingly built in groups?
+
+Each Energieatlas NRW record gives a location, commissioning year and, when reported, a hub height. Windatlas NRW 2025 gives a modelled mean horizontal wind profile for the containing 30 m cell. The 2009–2023 reference climate is common to all sites. The time axis follows commissioning. Operating and retired turbines count equally. Incomplete records of early retirements and replacement turbines can affect comparisons.
+
+The seven five-year cohorts contain **`r nfmt(nrow(main))` commissioning records**. Of these, `r nfmt(nrow(site_wind))` have usable wind at 150 m, and `r nfmt(nrow(rq2))` have usable winds at both 150 m and their documented hub height.
+
+```{r}
+#| label: show-cohort-code
+#| ref.label: "define-cohorts"
+#| eval: false
+#| echo: !expr knitr::is_html_output()
+#| code-summary: "Show R code for assigning commissioning cohorts"
+```
+
+```{r}
+#| label: fig-years
+#| fig-height: 2.17
+#| fig-cap: "Recorded commissioning events, 1990–2024. Status is at register retrieval."
+#| fig-alt: "Annual counts of turbines, stacked by operating or retired status."
+ggplot(main, aes(year, fill = status)) +
+  geom_bar(width = .83) +
+  scale_fill_manual(values = c(operating = teal, retired = "#9ca9b4"),
+                    labels = c(operating = "Operating", retired = "Retired")) +
+  scale_x_continuous(breaks = c(seq(1990, 2020, 5), 2024)) +
+  labs(y = "Turbines") + paper
+```
+
+```{r}
+#| label: fig-maps
+#| fig-height: 2.15
+#| fig-cap: "Locations in the first, middle and last cohorts. The maps share an extent, symbol size and CRS (EPSG:25832)."
+#| fig-alt: "Three maps of North Rhine-Westphalia showing turbine locations in 1990–94, 2005–09 and 2020–24."
+map_periods = cohort_names[c(1L, 4L, 7L)]
+map_data = main[main$cohort %in% map_periods, ]
+map_data$cohort = factor(map_data$cohort, levels = map_periods)
+map_counts = table(map_data$cohort)
+map_labels = setNames(paste0(map_periods, "  (n = ", nfmt(as.integer(map_counts)), ")"), map_periods)
+map_points = st_as_sf(map_data, coords = c("x", "y"), crs = 25832)
+ggplot() +
+  geom_sf(data = bundle$districts, fill = "#f3f5f4", colour = "#9caaaf", linewidth = .23) +
+  geom_sf(data = map_points, colour = teal, alpha = .68, shape = 16, size = .56, stroke = 0) +
+  facet_wrap(~cohort, nrow = 1, drop = FALSE, labeller = as_labeller(map_labels)) +
+  coord_sf(crs = st_crs(25832), datum = NA) + theme_void(base_size = 10) +
+  theme(strip.text = element_text(face = "bold", colour = ink), panel.spacing = grid::unit(4, "mm"))
+```
+
+{{< pagebreak >}}
+
+# Wind resources at turbine sites
+
+## RQ1 · Site wind at 150 m
+
+Wind at 150 m above ground provides a common reference across turbine types. The comparison uses every usable 150 m estimate, including turbines with unknown hub heights.
+
+```{r}
+#| label: show-site-code
+#| ref.label: "site-wind"
+#| eval: false
+#| echo: !expr knitr::is_html_output()
+#| code-summary: "Show R code for comparing site wind at 150 m"
+```
+
+```{r}
+#| label: fig-sites
+#| fig-height: 2.13
+#| fig-cap: "Wind at 150 m by commissioning cohort. Boxes show interquartile ranges, horizontal bars the medians and diamonds the means."
+#| fig-alt: "Seven boxplots of estimated wind speed at 150 metres with the cohort means shown as diamonds."
+ggplot(site_wind, aes(cohort, v150)) +
+  geom_boxplot(width = .55, linewidth = .36, outlier.size = .56,
+               outlier.alpha = .44, colour = teal, fill = "#dceeea") +
+  stat_summary(fun = mean, geom = "point", shape = 18, size = 2.55, colour = ink) +
+  scale_x_discrete(drop = FALSE) + labs(y = "Wind speed (m/s)") + paper
+```
+
+Mean wind at 150 m `r site_pattern`. The 2020–24 mean was `r sprintf("%.2f m/s %s", abs(site_change), if (site_change < 0) "below" else "above")` the 1990–94 mean.
+
+## RQ2 · Wind at recorded hub heights
+
+To see what changes at the actual hub, I estimate wind from each site’s atlas profile with a local power law. Estimates for the shortest early turbines depend most on downward extrapolation. Both wind curves and the height curve use the same turbines within each cohort.
+
+```{r}
+#| label: show-transfer-code
+#| ref.label: "local-power-law"
+#| eval: false
+#| echo: !expr knitr::is_html_output()
+#| code-summary: "Show R code for estimating hub-height wind"
+```
+
+```{r}
+#| label: fig-hub-comparison
+#| fig-height: 3.18
+#| fig-cap: "Cohort mean modelled winds and recorded hub heights. Each cohort uses the same turbines in both panels."
+#| fig-alt: "Mean wind speeds at 150 metres and at hub height above a second panel showing the mean hub height for the same turbines."
+labels = c("At 150 m", "At hub height")
+wind_plot_data = data.frame(cohort = factor(rep(coh$cohort, 2L), levels = cohort_names),
+                            speed = c(coh$rq2_mean_v150_ms, coh$rq2_mean_vhub_ms),
+                            height = factor(rep(labels, each = nrow(coh)), levels = labels))
+wind_plot = ggplot(wind_plot_data, aes(cohort, speed, colour = height, shape = height, group = height)) +
+  geom_line(linewidth = .74, na.rm = TRUE) + geom_point(size = 2.05, na.rm = TRUE) +
+  scale_colour_manual(values = setNames(c(teal, rust), labels)) +
+  scale_shape_manual(values = setNames(c(16, 17), labels)) +
+  scale_x_discrete(drop = FALSE) + scale_y_continuous(n.breaks = 5) +
+  labs(y = "Wind speed (m/s)") + paper + theme(axis.text.x = element_blank())
+height_plot = ggplot(coh, aes(factor(cohort, levels = cohort_names), mean_hub_rq2_m, group = 1)) +
+  geom_line(linewidth = .72, colour = ink, na.rm = TRUE) +
+  geom_point(size = 2.05, colour = ink, na.rm = TRUE) +
+  scale_x_discrete(drop = FALSE) + scale_y_continuous(n.breaks = 4) + labs(y = "Hub height (m)") + paper
+panels = lapply(list(wind_plot, height_plot), ggplotGrob)
+widths = grid::unit.pmax(panels[[1]]$widths, panels[[2]]$widths)
+grid::grid.newpage()
+grid::pushViewport(grid::viewport(layout = grid::grid.layout(2, 1, heights = grid::unit(c(1.2, 1), "null"))))
+for (i in seq_along(panels)) {
+  panels[[i]]$widths = widths
+  grid::pushViewport(grid::viewport(layout.pos.row = i))
+  grid::grid.draw(panels[[i]])
+  grid::popViewport()
+}
+grid::popViewport()
+```
+
+From 1990–94 to 2020–24, mean hub height went from `r sprintf("%.1f to %.1f", height_start, height_end)` m (`r sprintf("%+.1f", span$delta_hub_height_m)` m). Mean wind changed by `r sprintf("%+.2f", span$delta_v150_ms)` m/s at 150 m and `r sprintf("%+.2f", span$delta_vhub_ms)` m/s at hub height`r offset_text[[span$offset]]`. Local shear contributes to the adjustment, and the outcome is modelled wind speed.
+
+{{< pagebreak >}}
+
+# Spatial grouping and planned analysis
+
+## RQ3 · Isolation among new turbines
+
+A turbine is isolated if no other registered turbine within 1 km was commissioned in the same year, the year before or the year after. I exclude its own ID and include all located turbines. The time window crosses cohort boundaries, with 1989 and 2025 providing context at the endpoints.
+
+```{r}
+#| label: show-neighbourhood-code
+#| ref.label: "local-distances"
+#| eval: false
+#| echo: !expr knitr::is_html_output()
+#| code-summary: "Show R code for identifying nearby contemporary turbines"
+```
+
+```{r}
+#| label: fig-isolation
+#| fig-height: 2.74
+#| fig-cap: "Share of turbines without a contemporary neighbour within 1 km."
+#| fig-alt: "Seven bars on a zero-based percentage scale showing the share of isolated turbines by cohort."
+plot_data = transform(nb_stats, cohort = factor(cohort, levels = cohort_names))
+ggplot(plot_data, aes(cohort, isolated_1000_pct)) +
+  geom_col(width = .62, fill = teal, na.rm = TRUE) +
+  geom_text(aes(label = pc(isolated_1000_pct)), vjust = -.45, size = 3.15, na.rm = TRUE) +
+  scale_x_discrete(drop = FALSE) +
+  scale_y_continuous(labels = function(x) paste0(x, "%"), expand = expansion(mult = c(0, .13))) +
+  labs(y = "Isolated turbines") + paper
+```
+
+Isolation changed from `r pc(isolated_start)` to `r pc(isolated_end)` between 1990–94 and 2020–24 (`r sprintf("%+.1f", isolated_end - isolated_start)` percentage points). More commissioning events can make near neighbours more likely. Proximity indicates spatial grouping and leaves project membership and ownership uncertain.
+
+## Planned analysis
+
+**RQ1.** I will compare cohort contrasts with and without district fixed effects to assess how shifts between districts contribute to the statewide pattern. Moran’s $I$ will test residual spatial dependence.
+
+**RQ2.** I will decompose the change in mean hub-height wind into the change at 150 m and the change in the mean gap between heights. A joint spatial block bootstrap will estimate uncertainty, and alternative vertical transfers will test sensitivity.
+
+**RQ3.** I will permute commissioning years within districts, keeping locations and each district’s yearly totals fixed. Recomputing the neighbourhoods for each permutation will show how the observed pattern compares with random timing.
+
+**Sources.** [Energieatlas NRW register](https://data.gov.de/suche/daten/standorte-der-erneuerbaren-energien-und-stromerzeugenden-anlagen-nrwc5fb7) (LANUK NRW, retrieved `r retrieved`), [Windatlas NRW 2025](https://www.opengeodata.nrw.de/produkte/umwelt_klima/energie/windatlas/), [Geobasis NRW DVG2](https://www.opengeodata.nrw.de/produkte/geobasis/vkg/dvg/dvg2/), [Kelly (2025)](https://doi.org/10.3390/en18071589) and [Pebesma & Bivand (2023)](https://r-spatial.org/book/).

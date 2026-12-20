@@ -1,0 +1,189 @@
+NRW wind siting | submission snapshot
+Schema 2 
+WFS https://www.wfs.nrw.de/umwelt/erneuerbare_energien_wfs 
+               operating                  retired 
+  "Windenergieinbetrieb" "Windenergiestillgelegt" 
+Retrieved UTC 2026-12-20 12:21:06 
+Checked UTC 2026-12-20 12:21:06 
+WFS feature counts by record edition and status
+          
+           operating retired
+  20261101        27     463
+  20261201      4028     486
+All records 5004 
+Distinct unit IDs 5004 
+Missing commissioning year 0 
+Commissioned before 1990 5 
+Commissioned after 2025 223 
+Valid year 4776 
+Without coordinates in period 0 
+Located, commissioned 1990-2025 4776 
+Located, commissioned 1990-2024 4513 
+Hub height range in the raw register (m) 14.85 179 
+Units sharing coordinates in the study period (all retained)
+         unit_id    status year retirement_year      x       y
+ SEE921459401784 operating 2015              NA 456744 5707030
+ SEE923812665321 operating 2024              NA 324844 5659667
+ SEE953042952304   retired 2021            2023 324844 5659667
+ SEE961931239382 operating 2015              NA 309450 5655530
+ SEE969848710321 operating 2015              NA 318252 5591500
+        WEA_1152   retired 1997            2015 456744 5707030
+        WEA_1730   retired 2009            2015 309450 5655530
+         WEA_774   retired 2001            2014 318252 5591500
+Study coverage by cohort (2025 is a single year)
+ cohort_start located retired fixed unknown below_75m above_225m paired
+         1990     245     150   245      45       200          0      0
+         1995     561     265   561      56       483          0     22
+         2000    1370     490  1370      43       601          0    726
+         2005     517      32   517      23       157          0    337
+         2010     441       7   441      18        73          0    350
+         2015     832       2   832       6        47          0    779
+         2020     547       1   547       1         8          0    538
+         2025     263       0   263       1         0          0    262
+ paired_pct
+        0.0
+        3.9
+       53.0
+       65.2
+       79.4
+       93.6
+       98.4
+       99.6
+Districts by cohort (located units)
+      
+cohort Arnsberg Detmold Düsseldorf Köln Münster
+  1990       61      65         20   15      84
+  1995      137     249         30   55      90
+  2000      230     319        132  281     408
+  2005      108      79         80   98     152
+  2010       37     153         44   98     109
+  2015       79     237        112  177     227
+  2020      103     150         49   96     149
+  2025       58      73         18   53      61
+Boundary edition(s) 2025-11-12 
+District boundary or administrative-code reviews (all located WFS units)
+         unit_id   municipality matches within_50m    polygon       code
+ SEE901010687154       Marsberg       1       TRUE   Arnsberg   Arnsberg
+ SEE904408607697       Marsberg       1       TRUE   Arnsberg   Arnsberg
+ SEE915596475470    Petershagen       1       TRUE    Detmold    Detmold
+ SEE915893400724 Bad Wünnenberg       1       TRUE    Detmold    Detmold
+ SEE925925691266         Geseke       1       TRUE   Arnsberg   Arnsberg
+ SEE936211197089      Hattingen       1       TRUE   Arnsberg   Arnsberg
+ SEE940706227533       Lippetal       1       TRUE   Arnsberg   Arnsberg
+ SEE942828174450       Marsberg       1       TRUE   Arnsberg   Arnsberg
+ SEE944567197653           Hamm       1       TRUE   Arnsberg   Arnsberg
+ SEE956374040022 Bad Wünnenberg       1       TRUE    Detmold    Detmold
+ SEE958399263578       Marsberg       1       TRUE   Arnsberg   Arnsberg
+ SEE959316882889       Marsberg       1       TRUE   Arnsberg   Arnsberg
+ SEE960589380668    Bad Laasphe       1       TRUE   Arnsberg   Arnsberg
+ SEE967707531797 Rommerskirchen       1       TRUE Düsseldorf Düsseldorf
+ SEE975121691416     Hellenthal       1       TRUE       Köln       Köln
+ SEE979641905978      Isselburg       1       TRUE    Münster    Münster
+ SEE981429766220         Geseke       1       TRUE   Arnsberg   Arnsberg
+ SEE981561513874      Isselburg       1       TRUE    Münster    Münster
+ SEE983396700542           Hamm       1       TRUE   Arnsberg   Arnsberg
+ SEE983503677057       Marsberg       1       TRUE   Arnsberg   Arnsberg
+        WEA_1487       Marsberg       1       TRUE   Arnsberg   Arnsberg
+   district
+   Arnsberg
+   Arnsberg
+    Detmold
+    Detmold
+   Arnsberg
+   Arnsberg
+   Arnsberg
+   Arnsberg
+   Arnsberg
+    Detmold
+   Arnsberg
+   Arnsberg
+   Arnsberg
+ Düsseldorf
+       Köln
+    Münster
+   Arnsberg
+    Münster
+   Arnsberg
+   Arnsberg
+   Arnsberg
+Non-missing counts by atlas level for all located WFS records
+ v75 v100 v125 v150 v175 v200 v225 
+5004 5004 5004 5004 5004 5004 5004 
+125/175 m interpolation against held-out 150 m, 1990-2024 (m/s)
+            n          bias           mae          rmse 
+4513.00000000   -0.01408612    0.01503118    0.01749368 
+Atlas URL pattern https://www.opengeodata.nrw.de/produkte/umwelt_klima/energie/windatlas/WA-Windgeschwindigkeit-%dm_2025_EPSG25832.tif 
+Boundaries https://www.opengeodata.nrw.de/produkte/geobasis/vkg/dvg/dvg2/dvg2_EPSG25832_Shape.zip 
+GeoTIFF bands (m/s from LANUK product metadata), EPSG:25832
+ height_m columns rows          west         north            dx             dy
+       75    8387 8092 280284.999998 5820324.99988 30.0000000001 -30.0000000001
+      100    8387 8092 280284.999998 5820324.99988 30.0000000001 -30.0000000001
+      125    8387 8092 280284.999998 5820324.99988 30.0000000001 -30.0000000001
+      150    8387 8092 280284.999998 5820324.99988 30.0000000001 -30.0000000001
+      175    8387 8092 280284.999998 5820324.99988 30.0000000001 -30.0000000001
+      200    8387 8091 280274.999998 5820314.99988 30.0000000001 -30.0000000001
+      225    8387 8092 280284.999998 5820324.99988 30.0000000001 -30.0000000001
+    type nodata scale offset band_unit
+ Float32 -99999     1      0  untagged
+ Float32 -99999     1      0  untagged
+ Float32 -99999     1      0  untagged
+ Float32 -99999     1      0  untagged
+ Float32 -99999     1      0  untagged
+ Float32 -99999     1      0  untagged
+ Float32 -99999     1      0  untagged
+                                           file     bytes
+                       dvg2_EPSG25832_Shape.zip   2617474
+ WA-Windgeschwindigkeit-150m_2025_EPSG25832.tif  26336960
+  WA-Windgeschwindigkeit-75m_2025_EPSG25832.tif  31144216
+ WA-Windgeschwindigkeit-100m_2025_EPSG25832.tif  29057862
+ WA-Windgeschwindigkeit-125m_2025_EPSG25832.tif  26919222
+ WA-Windgeschwindigkeit-175m_2025_EPSG25832.tif  24738022
+ WA-Windgeschwindigkeit-200m_2025_EPSG25832.tif 111466136
+ WA-Windgeschwindigkeit-225m_2025_EPSG25832.tif  23498080
+                              md5
+ a2a07eb5e28435e2284b088c685b2214
+ 0da954da4562cb1c5221a0122d50f01b
+ 6777fb3eb179a8e803d49083346235f5
+ a62c8d3d75c874be7e5f06bcc922a3d6
+ d414c21515fcbf51940436cded491598
+ 244c8f82a31fb8ab228bcc313e3509b5
+ e3a42d5cad1486d9ad5cee6dc1492854
+ 60706f56308e4e974981812750ee719c
+R version 4.5.2 (2025-10-31 ucrt)
+Platform: x86_64-w64-mingw32/x64
+Running under: Windows 11 x64 (build 26300)
+
+Matrix products: default
+  LAPACK version 3.12.1
+
+locale:
+[1] LC_COLLATE=English_United States.utf8 
+[2] LC_CTYPE=English_United States.utf8   
+[3] LC_MONETARY=English_United States.utf8
+[4] LC_NUMERIC=C                          
+[5] LC_TIME=English_United States.utf8    
+
+time zone: Europe/Berlin
+tzcode source: internal
+
+attached base packages:
+[1] stats     graphics  grDevices utils     datasets  methods   base     
+
+other attached packages:
+[1] xml2_1.6.0    ggplot2_4.0.5 stars_0.7-4   abind_1.4-8   sf_1.1-4     
+
+loaded via a namespace (and not attached):
+ [1] vctrs_0.7.4        cli_3.6.6          knitr_1.52         rlang_1.3.0       
+ [5] xfun_0.64          DBI_1.4.0          KernSmooth_2.23-26 S7_1.0.1          
+ [9] jsonlite_2.0.0     glue_1.8.1         htmltools_0.5.9    e1071_1.7-17      
+[13] scales_1.4.0       rmarkdown_2.32     grid_4.5.2         evaluate_1.0.5    
+[17] classInt_0.4-11    fastmap_1.2.0      yaml_2.3.12        lifecycle_1.0.5   
+[21] compiler_4.5.2     RColorBrewer_1.1-3 Rcpp_1.1.2         farver_2.1.2      
+[25] digest_0.6.39      R6_2.6.1           class_7.3-23       parallel_4.5.2    
+[29] withr_3.0.3        tools_4.5.2        proxy_0.4-29       gtable_0.3.6      
+[33] units_1.1-1       
+          GEOS           GDAL         proj.4 GDAL_with_GEOS     USE_PROJ_H 
+      "3.14.1"       "3.12.1"        "9.7.1"         "true"         "true" 
+          PROJ 
+       "9.7.1" 
+Snapshot MD5 1ad7aa1f8a53376aae428721bd1f2f1b
